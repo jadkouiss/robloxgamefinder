@@ -1,0 +1,170 @@
+import os
+import asyncio
+import aiohttp
+import random
+import json
+import sys
+import subprocess
+from fastapi import FastAPI
+from aiohttp import ClientSession
+import uvicorn
+
+# --- Auto-install dependencies if missing ---
+def install(package):
+    subprocess.check_call([sys.executable, "-m", "pip", "install", package])
+
+try:
+    import aiohttp
+except ImportError:
+    install("aiohttp")
+    import aiohttp
+
+try:
+    import uvicorn
+except ImportError:
+    install("uvicorn")
+    import uvicorn
+
+try:
+    from fastapi import FastAPI
+except ImportError:
+    install("fastapi")
+    from fastapi import FastAPI
+
+# --- Configuration ---
+QUALIFIED_WEBHOOK = "YOUR_QUALIFIED_WEBHOOK_URL"
+DISQUALIFIED_WEBHOOK = "YOUR_DISQUALIFIED_WEBHOOK_URL"
+
+POST_INTERVAL = 30  # seconds
+ROBLOX_STAFF_GROUP = 1200769
+checked_games = set()
+
+app = FastAPI()
+
+@app.get("/")
+def home():
+    return {"status": "Bot is running and alive!"}
+
+# --- Helper functions ---
+async def get_json(session, url):
+    try:
+        async with session.get(url) as response:
+            if response.status != 200:
+                print(f"⚠️ API error {response.status} for {url}")
+                return {}
+            return await response.json()
+    except Exception as e:
+        print(f"⚠️ Failed to fetch {url}: {e}")
+        return {}
+
+async def user_follower_count(session, user_id):
+    data = await get_json(session, f"https://friends.roblox.com/v1/users/{user_id}/followers/count")
+    return data.get("count", 0)
+
+async def is_roblox_staff(session, user_id):
+    data = await get_json(session, f"https://groups.roblox.com/v1/users/{user_id}/groups/roles")
+    for g in data.get("data", []):
+        if g["group"]["id"] == ROBLOX_STAFF_GROUP:
+            return True
+    return False
+
+async def has_discord_link_for_group(session, group_id):
+    data = await get_json(session, f"https://groups.roblox.com/v1/groups/{group_id}/social-links")
+    for link in data.get("data", []):
+        if link.get("type") == "Discord":
+            return True
+    return False
+
+async def group_member_count(session, group_id):
+    data = await get_json(session, f"https://groups.roblox.com/v1/groups/{group_id}")
+    return data.get("memberCount", 0)
+
+# --- Main logic ---
+async def fetch_games(session):
+    url = "https://games.roblox.com/v1/games/list?sortOrder=Asc&limit=100"
+    data = await get_json(session, url)
+    return data.get("data", [])
+
+async def send_webhook(webhook_url, embed):
+    async with aiohttp.ClientSession() as session:
+        await session.post(webhook_url, json={"embeds": [embed]})
+
+async def process_game(session, game):
+    game_id = game["id"]
+    if game_id in checked_games:
+        return None
+
+    checked_games.add(game_id)
+    reasons = []
+    passes = True
+
+    name = game.get("name", "Unknown")
+    playing = game.get("playing", 0)
+    creator = game.get("creator", {})
+
+    # CCU range filter
+    if playing < 200 or playing > 15000:
+        reasons.append(f"CCU {playing} not in range 200–15000")
+        passes = False
+
+    # Creator filters
+    if creator.get("type") == "User":
+        followers = await user_follower_count(session, creator["id"])
+        if followers > 25000:
+            reasons.append(f"Creator has {followers} followers (>25k)")
+            passes = False
+        if await is_roblox_staff(session, creator["id"]):
+            reasons.append("Creator is Roblox staff")
+            passes = False
+    elif creator.get("type") == "Group":
+        group_id = creator["id"]
+        member_count = await group_member_count(session, group_id)
+        if member_count > 110000:
+            reasons.append(f"Group has {member_count} members (>110k)")
+            passes = False
+        if not await has_discord_link_for_group(session, group_id):
+            reasons.append("No Discord link found")
+            passes = False
+        owner = creator.get("owner", {})
+        if owner and await is_roblox_staff(session, owner.get("userId")):
+            reasons.append("Group owner is Roblox staff")
+            passes = False
+    else:
+        reasons.append("Unknown creator type")
+        passes = False
+
+    embed = {
+        "title": name,
+        "url": f"https://www.roblox.com/games/{game_id}",
+        "thumbnail": {
+            "url": f"https://www.roblox.com/asset-thumbnail/image?assetId={game.get('rootPlaceId')}&width=420&height=420&format=png"
+        },
+    }
+
+    if passes:
+        embed["description"] = f"✅ Qualified — {playing} players currently online."
+        embed["color"] = 0x00FF00
+        await send_webhook(QUALIFIED_WEBHOOK, embed)
+        print(f"✅ Qualified: {name}")
+    else:
+        embed["description"] = f"❌ Disqualified:\n" + "\n".join(f"- {r}" for r in reasons)
+        embed["color"] = 0xFF0000
+        await send_webhook(DISQUALIFIED_WEBHOOK, embed)
+        print(f"❌ Disqualified: {name} ({'; '.join(reasons)})")
+
+async def run_bot():
+    while True:
+        async with aiohttp.ClientSession() as session:
+            games = await fetch_games(session)
+            if not games:
+                print("⚠️ No games returned.")
+            for game in random.sample(games, min(5, len(games))):
+                await process_game(session, game)
+        print("✅ Interval complete. Waiting 30s...\n")
+        await asyncio.sleep(POST_INTERVAL)
+
+# --- Main entry ---
+if __name__ == "__main__":
+    loop = asyncio.get_event_loop()
+    loop.create_task(run_bot())
+    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", 8080)))
